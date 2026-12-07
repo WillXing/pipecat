@@ -29,7 +29,11 @@ from pipecat.frames.frames import (
     FunctionCallCancelFrame,
     FunctionCallResultFrame,
     FunctionCallResultProperties,
+    LLMContextFrame,
+    LLMContextRealtimePreSeedFrame,
     LLMMessagesAppendFrame,
+    LLMMessagesTransformFrame,
+    LLMMessagesUpdateFrame,
 )
 from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -254,6 +258,76 @@ class TestOpenAIRealtimeIntermediateResults(
 
         (item,) = self._items()
         self.assertEqual(item.role, "user")
+
+    async def test_an_append_before_the_conversation_is_set_up_still_carries_a_patch(self):
+        self.service._llm_needs_conversation_setup = True
+        frame = _append()
+
+        await self.service._handle_messages_append(frame)
+
+        self.assertEqual(self._items(), [])
+        self.assertEqual(frame.realtime_patch.appends, frame.messages)
+
+    async def test_an_update_carries_a_patch_and_sends_nothing(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        self.service._context.add_message(question)
+        fresh = {"role": "developer", "content": "Start over."}
+        frame = LLMMessagesUpdateFrame(messages=[fresh])
+
+        await self.service._handle_messages_update(frame)
+
+        self.assertEqual(frame.realtime_patch.removals, [question])
+        self.assertEqual(self._sent(), [])
+
+    async def test_a_transform_carries_a_patch_and_sends_nothing(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        self.service._context.add_message(question)
+        frame = LLMMessagesTransformFrame(transform=lambda messages: [])
+
+        await self.service._handle_messages_transform(frame)
+
+        self.assertEqual(frame.realtime_patch.removals, [question])
+        self.assertEqual(self._sent(), [])
+
+    async def _conversation_set_up_after(self, context: LLMContext, edit) -> str:
+        """Run a session whose first context frame follows a context edit.
+
+        Returns the conversation items the service sets the session up with,
+        as JSON.
+        """
+        service = self._build_service()
+        service.send_client_event = AsyncMock()
+        service.push_frame = AsyncMock()
+        service._api_session_ready = True
+
+        for frame in (
+            LLMContextRealtimePreSeedFrame(context=context),
+            edit,
+            LLMContextFrame(context=context),
+        ):
+            await service.process_frame(frame, FrameDirection.DOWNSTREAM)
+
+        sent = [c.args[0] for c in service.send_client_event.call_args_list]
+        return json.dumps([e.item.model_dump() for e in sent if hasattr(e, "item")])
+
+    async def test_an_update_ahead_of_the_first_context_is_in_the_conversation_set_up(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        context = LLMContext([question])
+        update = LLMMessagesUpdateFrame(messages=[{"role": "user", "content": "Tell me a joke."}])
+
+        items = await self._conversation_set_up_after(context, update)
+
+        self.assertIn("Tell me a joke.", items)
+        self.assertNotIn("What's the weather?", items)
+        self.assertEqual(context.get_messages(), [question])
+
+    async def test_an_append_ahead_of_the_first_context_is_in_the_conversation_set_up(self):
+        context = LLMContext([{"role": "user", "content": "What's the weather?"}])
+
+        items = await self._conversation_set_up_after(context, _append("The order has shipped."))
+
+        self.assertIn("What's the weather?", items)
+        self.assertIn("The order has shipped.", items)
 
 
 class TestGrokRealtimeIntermediateResults(
